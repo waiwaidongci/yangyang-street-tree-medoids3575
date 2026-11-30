@@ -3,12 +3,14 @@ import numpy as np
 from scipy.spatial.distance import cdist
 from sklearn.preprocessing import RobustScaler
 
+from src.domain import renumbering
 from src.domain.numeric import matrix, number
 
 
 READINGS = ("initial_water_mm", "water_10min_mm", "water_30min_mm", "grate_cover_pct")
 RADIUS_FIELDS = ("initial_water_mm", "grate_cover_pct", "drained_10min_fraction", "drained_30min_fraction")
 REFERENCE_LIMIT = 220
+SPLIT_SEED = 14603
 
 
 def build_medoids(distances, count):
@@ -43,7 +45,19 @@ def build_medoids(distances, count):
     return medoids, swaps
 
 
-def evaluate(rows, params):
+def _basin_split(rows, alias_map):
+    """Group rows by physical basin, then assign whole basins to fit/holdout."""
+    canonical_ids = renumbering.canonical_identifiers(rows, alias_map or {})
+    basins = renumbering.basin_groups(canonical_ids)
+    # A fixed seed keeps the partition reproducible while the unit of splitting is
+    # the physical basin rather than the individual reading.
+    shuffled = np.random.default_rng(SPLIT_SEED).permutation(np.array(sorted(basins)))
+    holdout_basins = set(shuffled[::5].tolist())
+    sides = ["holdout" if basin in holdout_basins else "fit" for basin in canonical_ids]
+    return canonical_ids, sides, holdout_basins
+
+
+def evaluate(rows, params, alias_map=None):
     readings = matrix(rows, READINGS)
     initial, after_ten, after_thirty, cover = readings.T
     if np.any(after_thirty > after_ten) or np.any(after_ten > initial):
@@ -53,10 +67,16 @@ def evaluate(rows, params):
     drained_thirty = np.divide(initial - after_thirty, initial, out=np.ones_like(initial), where=positive)
     features = np.column_stack((initial, cover, drained_ten, drained_thirty))
 
-    ordered = np.array(sorted(range(len(rows)), key=lambda i: rows[i]["id"]))
-    shuffled = np.random.default_rng(14603).permutation(ordered)
-    holdout = shuffled[::5]
-    reference = np.delete(shuffled, np.s_[::5])[:REFERENCE_LIMIT]
+    canonical_ids, sides, holdout_basins = _basin_split(rows, alias_map)
+    # Contract: every reading of one physical basin must stay on one side.
+    mixed = renumbering.cross_group_basins(canonical_ids, sides)
+    if mixed:
+        raise ValueError(f"Physical basins split across fit and holdout: {mixed}.")
+    holdout = np.array([i for i, side in enumerate(sides) if side == "holdout"])
+    fit = np.array([i for i, side in enumerate(sides) if side == "fit"])
+    if holdout.size == 0:
+        raise ValueError("No holdout basins available; import more distinct tree basins.")
+    reference = fit[:REFERENCE_LIMIT]
     if len(np.unique(features[reference], axis=0)) < params.profile_count:
         raise ValueError("Fewer distinct tree-pool readings than requested profiles; sample additional conditions.")
     scaled = RobustScaler().fit(features[reference]).transform(features)
@@ -73,7 +93,8 @@ def evaluate(rows, params):
         group = int(assignment[i])
         representative = medoids[group]
         records.append({
-            "id": row["id"], "basin_profile": labels[group], "reference_basin_id": rows[representative]["id"],
+            "id": row["id"], "canonical_basin_id": canonical_ids[i], "split_side": sides[i],
+            "basin_profile": labels[group], "reference_basin_id": rows[representative]["id"],
             "street_segment": row["street_segment"], "chainage_m": row["chainage_m"],
             "water_30min_mm": row["water_30min_mm"], "drained_30min_pct": number(drained_thirty[i] * 100),
             "profile_distance": number(closest[i]), "is_reference": i == representative,
@@ -86,9 +107,13 @@ def evaluate(rows, params):
             "reference_profile_count": len(medoids),
         },
         "diagnostics": {
-            "fit_rows": len(reference), "holdout_rows": len(holdout), "swap_count": swaps,
-            "resampling_seed": 14603, "scaled_fields": list(RADIUS_FIELDS),
+            "fit_rows": len(reference), "holdout_rows": int(holdout.size), "swap_count": swaps,
+            "resampling_seed": SPLIT_SEED, "scaled_fields": list(RADIUS_FIELDS),
             "off_profile_cutoff": number(review_cutoff),
+            "split_unit": "physical_basin",
+            "canonical_basin_count": len(renumbering.basin_groups(canonical_ids)),
+            "holdout_basin_count": len(holdout_basins),
+            "cross_group_basins": mixed,
             "medoids": [
                 {"basin_profile": label, "id": rows[i]["id"], "retained_depth_30min_mm": number(after_thirty[i])}
                 for label, i in zip(labels, medoids)

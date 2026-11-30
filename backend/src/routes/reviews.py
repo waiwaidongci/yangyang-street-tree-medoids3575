@@ -15,6 +15,9 @@ class ReviewInput(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     verdict: Verdict
     note: str = Field(min_length=8, max_length=600)
+    # Set when this run recalculates a previously held batch. On approval the hold
+    # on the referenced run is resolved once the original threshold still passes.
+    replaces_run_id: UUID | None = None
 
 
 class ReviewItem(ReviewInput):
@@ -29,7 +32,6 @@ router = APIRouter(prefix="/runs/{run_id}", tags=["Review and handoff"])
 @router.put("/review", response_model=ReviewItem)
 def submit_review(run_id: UUID, data: ReviewInput, user=Depends(require(Role.REVIEWER))):
     return reviews.decide(run_id, user["id"], data)
-
 
 @router.get("/release")
 def release(run_id: UUID, _user=Depends(current_user)):

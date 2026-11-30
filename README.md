@@ -55,6 +55,17 @@ curl --fail http://127.0.0.1:18297/api/auth/login \
 
 验证时可下调停靠容量到 0，确认表为空且候选全部保留待派发；把观察容量调到 4，确认按街段及桩号递增导出；将随访深度增至高于起始值，确认作业失败。
 
+## 换牌、串组与暂停派单
+
+树池可能多次换牌，而改号记录晚到。系统以只追加的改号台账把旧号与新号解析到同一物理树池的规范号，支持按生效时间串联的链式换牌；两块不同树池并到同一新牌、或换牌成环都会被拒绝。
+
+- 登记改号：审核员 `POST /api/renumbering/events`，给出 `previous_identifier`、`current_identifier` 与可选 `effective_at`、`note`。`GET /api/renumbering/events` 查看台账。
+- 同一物理树池的全部读数只能落在拟合或留出一边。划分以规范号（物理树池）为单位，作业诊断中的 `split_unit` 为 `physical_basin`，`cross_group_basins` 必须为空。
+- 登记改号后，系统对全部已审核放行的批次按最新改号关系回算。若同一物理树池的读数被既有划分同时归到拟合与留出（串组），该批次自动挂起暂停：`POST /api/runs/{id}/patrol-rounds` 与 `GET /api/runs/{id}/release/drain-inspection-rounds` 都返回 `409 dispatch_held`。可在 `GET /api/runs/{id}/dispatch-holds` 查看暂停原因与串组池号。
+- 暂停只挡新巡线单。挂起前已经领走的单照常使用：领单时会冻结该停靠项与当时的改号映射版本，回读（`PUT /api/patrol-rounds/{round_id}/claims/{observation_id}/readback`）按领单时冻结的依据校验，不受后续换牌影响。
+- 恢复发单需要对受影响批次重新提交一次计算（补算）。补算仍按原门槛 `holdout_p90_profile_distance <= 0.50` 验收，并在审核时按**最新**改号关系复查：仍串组的补算不能获批、不能发单。审核通过时在 `PUT /api/runs/{id}/review` 带上 `replaces_run_id` 指向被暂停的旧批次，即解除其暂停。
+- 改号与补算并发时一律以最新改号关系为准；其余未串组的已放行批次照常派单，不受影响。
+
 ## 观测与算法
 
 每行均需提供批次内唯一的 `id`。范围、参数默认值和错误由 `/api/workflow` 与 API 共同约束。

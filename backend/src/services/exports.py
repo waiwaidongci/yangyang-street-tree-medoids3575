@@ -6,7 +6,7 @@ from src.domain import handoff
 from src.domain.contract import RESOURCE
 from src.enums import Verdict
 from src.errors import Problem
-from src.models import reviews, runs
+from src.models import holds, reviews, runs
 
 
 def publication(run_id):
@@ -44,6 +44,12 @@ def render_csv(release):
 
 
 def allocation(run_id, capacity):
+    with pool.connection() as conn:
+        if holds.active_for_run(conn, run_id) is not None:
+            raise Problem(
+                409, "dispatch_held",
+                "New patrol rounds are paused until the recalculated batch is approved under the latest renumbering.",
+            )
     released = publication(run_id)
     plan = handoff.plan(released["artifact"]["records"], capacity)
     return {
